@@ -1,5 +1,7 @@
 # Black Hole
 
+## [🚀 Launch Interactive Simulation](https://aidenmansourfar.github.io/black-hole/)
+
 A black hole you can fly around in your browser. The bending of light is calculated for every pixel, live, on your graphics card.
 
 ![A black hole with a glowing disk of gas, its far side bent up over the shadow](preview.jpg)
