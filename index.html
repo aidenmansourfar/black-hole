@@ -41,6 +41,7 @@ button { font-size: 18px; padding: 10px 16px; min-height: 48px; }
   <p id="note" role="status"></p>
   <p id="clock"></p>
   <p id="hint">Drag to orbit · Scroll to change distance</p>
+  <p style="margin: 0 0 10px; max-width: 85ch; font-size: 16px">Bend light: Gravity curves light around the black hole. Doppler: Gas moving toward you looks brighter and bluer; the other side dims.</p>
   <div class="bar">
     <div class="set" role="group" aria-label="Views">
       <button data-view="wide">Wide</button>
@@ -55,6 +56,7 @@ button { font-size: 18px; padding: 10px 16px; min-height: 48px; }
     </div>
     <div class="set">
       <button id="save">Save picture</button>
+      <button id="pause">Pause</button>
       <button id="hide">Hide controls (H)</button>
     </div>
   </div>
@@ -322,6 +324,8 @@ function fit() {
 
 /* ---------- Main loop ---------- */
 let last = 0, slow = 0, seen = 0, clockText = "";
+  let paused = false;
+  $("pause").onclick = () => $("pause").textContent = (paused = !paused) ? "Resume" : "Pause";
 function frame(now) {
   requestAnimationFrame(frame);
   const real = Math.max(.001, (now - last) / 1000), dt = Math.min(.1, real); last = now;
@@ -332,7 +336,7 @@ function frame(now) {
     if (avg > 1 / 32 && scale > .3) scale = Math.max(.3, scale * .8);
     else if (avg < 1 / 52 && scale < 1) scale = Math.min(1, scale * 1.12);
   }
-  if (!still) { time += dt; if (now - moved > 2500 && !held.size) goal.turn += dt * .012; }
+  if (!still && !paused) { time += dt; if (now - moved > 2500 && !held.size) goal.turn += dt * .012; }
   const ease = still ? 1 : 1 - Math.exp(-dt * 2.6);
   for (const k of ["tilt", "look", "roll", "turn"]) cam[k] += (goal[k] - cam[k]) * ease;
   cam.dist *= Math.pow(goal.dist / cam.dist, ease);
