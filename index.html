@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Black Hole</title>
+<style>
+:root { color-scheme: dark; --ink: #f4efe8; --dim: #b3aba1; --line: rgba(244,239,232,.24); --hot: #ffb469; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+body { color: var(--ink); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+canvas:active { cursor: grabbing; }
+.ui { position: fixed; left: 0; right: 0; bottom: 0; padding: 72px 24px 20px; pointer-events: none;
+  background: linear-gradient(transparent, rgba(0,0,0,.72) 40%, rgba(0,0,0,.9)); transition: opacity .3s; }
+.ui.off { opacity: 0; visibility: hidden; }
+#note { margin: 0 0 4px; max-width: 62ch; font-size: 17px; text-wrap: pretty; }
+#clock { margin: 0 0 16px; color: var(--dim); font-variant-numeric: tabular-nums; }
+.bar { display: flex; flex-wrap: wrap; gap: 12px 28px; }
+.set { display: flex; flex-wrap: wrap; gap: 8px; }
+button { pointer-events: auto; font: inherit; color: var(--ink); background: rgba(0,0,0,.45); border: 1px solid var(--line);
+  border-radius: 6px; padding: 8px 13px; min-height: 40px; cursor: pointer; }
+button:hover { border-color: var(--ink); }
+button:focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
+button[aria-pressed=true] { border-color: var(--hot); color: var(--hot); }
+#fail { position: fixed; inset: 0; display: none; place-items: center; padding: 24px; text-align: center; font-size: 18px; }
+@media (max-width: 640px) { .ui { padding: 56px 16px 16px; } #note { font-size: 15px; } button { padding: 7px 10px; font-size: 14px; } .bar { gap: 8px; } }
+@media (prefers-reduced-motion: reduce) { .ui { transition: none; } }
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0" aria-label="A black hole with a glowing disk of gas around it. Drag to orbit, scroll to change distance."></canvas>
+<div class="ui" id="ui">
+  <p id="note" role="status"></p>
+  <p id="clock"></p>
+  <div class="bar">
+    <div class="set" role="group" aria-label="Views">
+      <button data-view="wide">Wide</button>
+      <button data-view="edge">Edge-on</button>
+      <button data-view="above">From above</button>
+      <button data-view="close">Up close</button>
+    </div>
+    <div class="set" role="group" aria-label="Physics">
+      <button data-flag="bend" aria-pressed="true">Bend light</button>
+      <button data-flag="doppler" aria-pressed="true">Doppler</button>
+      <button data-flag="disk" aria-pressed="true">Disk</button>
+    </div>
+    <div class="set">
+      <button id="save">Save picture</button>
+      <button id="hide">Hide controls (H)</button>
+    </div>
+  </div>
+</div>
+<div id="fail">This needs WebGL 2, which this browser or device doesn't have turned on.</div>
+
+<script id="trace" type="x-shader">#version 300 es
+precision highp float;
+/* Lengths are measured in event-horizon radii, so the horizon sits at r = 1. */
+uniform vec2 uRes, uJitter;
+uniform float uTime, uFov, uBend, uDoppler, uDisk;
+uniform vec3 uCam;
+uniform mat3 uRot;
+out vec4 outColor;
+
+const float R_IN = 3.0;     // closest stable orbit around a non-spinning black hole
+const float R_OUT = 13.0;
+const float R_FAR = 60.0;
+
+float hash(vec3 p) { p = fract(p * vec3(.1031, .1030, .0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z); }
+vec3 hash3(vec3 p) { return vec3(hash(p), hash(p + 17.3), hash(p + 41.7)); }
+float noise(vec3 p) {
+  vec3 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p) { float s = 0., a = .5; for (int i = 0; i < 5; i++) { s += a * noise(p); p = p * 2.03 + 7.1; a *= .5; } return s; }
+
+// Approximate colour of a hot object at temperature T (kelvin), linear light.
+vec3 blackbody(float T) {
+  T = clamp(T, 1000., 30000.) / 100.;
+  float r = T <= 66. ? 1. : 1.293 * pow(T - 60., -.1332);
+  float g = T <= 66. ? .3901 * log(T) - .6318 : 1.13 * pow(T - 60., -.0755);
+  float b = T >= 66. ? 1. : (T <= 19. ? 0. : .5432 * log(T - 10.) - 1.1963);
+  return pow(clamp(vec3(r, g, b), 0., 1.), vec3(2.2));
+}
+
+float gasLayer(float r, float phi, float t, float seed) {
+  float a = phi - sqrt(.5 / (r * r * r)) * t;           // inner gas orbits faster
+  vec3 q = vec3(cos(a) * 2.3, sin(a) * 2.3, r * 1.5 + seed);
+  float broad = fbm(q);
+  float fine = fbm(vec3(q.xy * 2.2, r * 7. + seed * 3.));
+  return broad * .55 + fine * .65;
+}
+// Two copies fade in and out so the swirl never winds itself into mush.
+float gas(float r, float phi) {
+  const float P = 70.;
+  float t = uTime * 2.2, a = fract(t / P), b = fract(t / P + .5);
+  float w = abs(a * 2. - 1.);
+  return mix(gasLayer(r, phi, (a - .5) * P + 40., 0.), gasLayer(r, phi, (b - .5) * P + 40., 23.), w);
+}
+
+vec4 diskAt(vec3 p, vec3 dir) {
+  float r = length(p.xz);
+  if (r < R_IN || r > R_OUT) return vec4(0);
+  float heat = pow(R_IN / r, .75) * pow(max(1. - sqrt(R_IN / r), 0.), .25) / .488;
+  float g = 1.;
+  if (uDoppler > .5) {
+    float beta = sqrt(.5 / (r - 1.));                    // orbital speed, fraction of light speed
+    vec3 orbit = vec3(-p.z, 0., p.x) / r;
+    float toward = dot(orbit, -dir);
+    g = sqrt(1. - 1. / r) * sqrt(1. - beta * beta) / (1. - beta * toward) / sqrt(1. - 1. / length(uCam));
+  }
+  float n = gas(r, atan(p.z, p.x));
+  float streak = smoothstep(.34, .84, n);
+  float edge = smoothstep(R_IN, R_IN + .35, r) * (1. - smoothstep(R_OUT * .5, R_OUT, r + (n - .5) * 5.));
+  float alpha = clamp(edge * (.22 + 1.05 * streak), 0., .97);
+  vec3 glow = blackbody(4700. * heat * g) * pow(heat, 2.3) * pow(g, 3.) * (.35 + 2.6 * streak * streak) * 2.1;
+  return vec4(glow, alpha);
+}
+
+vec3 starLayer(vec3 d, float scale, float amount, float size) {
+  vec3 p = d * scale, c = floor(p), h = hash3(c);
+  if (h.x > amount) return vec3(0);
+  vec3 s = normalize(c + .25 + .5 * hash3(c + 5.));
+  float dist = length(cross(d, s));
+  float px = max(size, .9 * uFov / uRes.y);
+  float b = pow(size / px, 1.6) * exp(-dist * dist / (px * px)) * (.25 + 5. * pow(h.y, 7.));
+  return b * mix(vec3(1., .72, .5), vec3(.66, .8, 1.), h.z);
+}
+vec3 sky(vec3 d) {
+  vec3 c = starLayer(d, 26., .13, .0011) * 3.2 + starLayer(d, 61., .10, .0008) * 1.6 + starLayer(d, 127., .08, .0007) * .9;
+  vec3 n = normalize(vec3(.35, .82, -.45));
+  float h = dot(d, n), band = exp(-h * h * 11.);
+  float cloud = fbm(d * 3.2 + 3.), dust = fbm(d * 7.5 + 11.);
+  c += band * pow(cloud, 2.) * mix(vec3(.20, .11, .07), vec3(.09, .11, .19), cloud) * (1. - smoothstep(.42, .72, dust) * .85) * 1.3;
+  return c;
+}
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy + uJitter - .5 * uRes) / uRes.y * uFov;
+  vec3 dir = uRot * normalize(vec3(uv, -1.));
+  vec3 p = uCam;
+  float rc = length(p);
+  if (uBend > .5) {                                      // what a hovering camera really sees
+    vec3 up = p / rc; float along = dot(dir, up);
+    dir = normalize(dir + up * along * (sqrt(1. - 1. / rc) - 1.));
+  }
+  vec3 v = dir;
+  vec3 L = cross(p, v);
+  float h2 = uBend > .5 ? dot(L, L) : 0.;
+  vec3 color = vec3(0); float clear = 1.; bool fell = false;
+
+  for (int i = 0; i < 260; i++) {
+    float r2 = dot(p, p), r = sqrt(r2);
+    if (r < 1.) { fell = true; break; }
+    if (r > R_FAR && dot(p, v) > 0.) break;
+    float dt = r * .085 / length(v);
+    vec3 old = p;
+    v += -1.5 * h2 * p / (r2 * r2 * r) * dt * .5;        // path of light near a black hole
+    p += v * dt;
+    r2 = dot(p, p); r = sqrt(r2);
+    v += -1.5 * h2 * p / (r2 * r2 * r) * dt * .5;
+    if (uDisk > .5 && old.y * p.y < 0.) {
+      vec4 d = diskAt(mix(old, p, old.y / (old.y - p.y)), normalize(v));
+      color += clear * d.rgb * d.a; clear *= 1. - d.a;
+      if (clear < .02) break;
+    }
+  }
+  if (!fell && clear > .02) color += clear * sky(normalize(v));
+  outColor = vec4(min(color, vec3(40.)), 1.);
+}
+</script>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const canvas = $("c");
+const gl = canvas.getContext("webgl2", { antialias: false, powerPreference: "high-performance" });
+if (!gl) { $("fail").style.display = "grid"; $("ui").hidden = true; throw new Error("WebGL 2 is not available"); }
+const FLOAT = !!gl.getExtension("EXT_color_buffer_float") || !!gl.getExtension("EXT_color_buffer_half_float");
+
+/* ---------- Shaders ---------- */
+const VERT = `#version 300 es
+void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2. - 1., 0., 1.); }`;
+const HEAD = `#version 300 es
+precision highp float; out vec4 o; uniform sampler2D a, b; uniform vec2 px; uniform float k;
+`;
+const BLEND = HEAD + `void main(){ ivec2 q = ivec2(gl_FragCoord.xy); o = mix(texelFetch(b, q, 0), texelFetch(a, q, 0), k); }`;
+const DOWN = HEAD + `void main(){ vec2 u = gl_FragCoord.xy * px; vec2 h = px * .5;
+  vec3 c = texture(a, u).rgb * 4.;
+  c += texture(a, u + h).rgb + texture(a, u - h).rgb + texture(a, u + vec2(h.x, -h.y)).rgb + texture(a, u + vec2(-h.x, h.y)).rgb;
+  o = vec4(c / 8., 1.); }`;
+const UP = HEAD + `void main(){ vec2 u = gl_FragCoord.xy * px; vec2 h = px; vec3 c = vec3(0);
+  c += texture(a, u + vec2(-h.x, 0.)).rgb + texture(a, u + vec2(h.x, 0.)).rgb + texture(a, u + vec2(0., h.y)).rgb + texture(a, u - vec2(0., h.y)).rgb;
+  c += 2. * (texture(a, u + h * .5).rgb + texture(a, u - h * .5).rgb + texture(a, u + vec2(h.x, -h.y) * .5).rgb + texture(a, u + vec2(-h.x, h.y) * .5).rgb);
+  o = vec4(c / 12. * k, 1.); }`;
+const SHOW = HEAD + `
+vec3 film(vec3 x){ return clamp((x * (2.51 * x + .03)) / (x * (2.43 * x + .59) + .14), 0., 1.); }
+void main(){ vec2 u = gl_FragCoord.xy * px;
+  vec3 c = texture(a, u).rgb + texture(b, u).rgb * .16;
+  c = pow(film(c * k), vec3(1. / 2.2));
+  float n = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+  o = vec4(c + (n - .5) / 255., 1.); }`;
+
+function program(frag) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, frag]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src.trim()); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const names = {}, count = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < count; i++) { const n = gl.getActiveUniform(p, i).name; names[n] = gl.getUniformLocation(p, n); }
+  return { p, u: names };
+}
+const trace = program($("trace").textContent), blend = program(BLEND), down = program(DOWN), up = program(UP), show = program(SHOW);
+gl.bindVertexArray(gl.createVertexArray());
+
+/* ---------- Render targets ---------- */
+function target(w, h) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, FLOAT ? gl.RGBA16F : gl.RGBA8, w, h, 0, gl.RGBA, FLOAT ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  return { t, f, w, h };
+}
+let T = null, scale = .7;
+function makeTargets(w, h) {
+  if (T) for (const x of [T.raw, T.old, T.now, ...T.mips]) { gl.deleteTexture(x.t); gl.deleteFramebuffer(x.f); }
+  T = { w, h, raw: target(w, h), old: target(w, h), now: target(w, h), mips: [], fresh: true };
+  for (let i = 1; i <= 6; i++) T.mips.push(target(Math.max(2, w >> i), Math.max(2, h >> i)));
+}
+function pass(prog, out, w, h, a, b, k) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, out); gl.viewport(0, 0, w, h); gl.useProgram(prog.p);
+  if (a) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, a.t); gl.uniform1i(prog.u.a, 0); }
+  if (b) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, b.t); gl.uniform1i(prog.u.b, 1); }
+  if (prog.u.px) gl.uniform2f(prog.u.px, 1 / w, 1 / h);
+  if (prog.u.k) gl.uniform1f(prog.u.k, k);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ---------- Camera ---------- */
+// dist: radii from the centre. tilt: angle above the disk. look: turns the view away from the hole.
+const VIEWS = {
+  wide:  { dist: 19,  tilt: .13,  look: 0,    roll: -.16, note: "The arch above the shadow is the far side of the disk. Its light is bent up and over the black hole to reach you." },
+  edge:  { dist: 15,  tilt: .025, look: 0,    roll: 0,    note: "The disk is flat and seen from the side. The ring standing up around the shadow is the same flat disk, bent into view." },
+  above: { dist: 23,  tilt: 1.32, look: 0,    roll: 0,    note: "The thin bright ring hugging the shadow is disk light that swung around behind the black hole before reaching you." },
+  close: { dist: 1.9, tilt: .42,  look: 1.05, roll: .1,   note: "You are hovering inside the disk's inner edge, close to the horizon. Gravity squeezes the whole sky toward the direction away from the hole." },
+};
+const FLAG_NOTES = {
+  bend: ["Light now travels in straight lines. This is how the disk would look if gravity had no effect on light.", "Light bends again. The far side of the disk swings up over the top of the shadow."],
+  doppler: ["Doppler is off, so both sides of the disk glow evenly.", "Gas on one side races toward you at up to half the speed of light, which makes it brighter and bluer. The other side fades."],
+  disk: ["Without the disk, you only see the shadow and the stars behind it, warped into arcs.", "The disk is gas orbiting so fast that it glows."],
+};
+const flags = { bend: true, doppler: true, disk: true };
+const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const cam = { ...VIEWS.wide, turn: .6 }, goal = { ...cam };
+if (!still) { cam.dist = 34; cam.tilt = .5; }
+let moved = 0;
+
+function setView(name) {
+  Object.assign(goal, VIEWS[name]); $("note").textContent = VIEWS[name].note;
+  document.querySelectorAll("[data-view]").forEach(b => b.setAttribute("aria-pressed", b.dataset.view === name));
+}
+function freeView() { document.querySelectorAll("[data-view]").forEach(b => b.setAttribute("aria-pressed", false)); moved = performance.now(); }
+function orbit(dx, dy) { goal.turn -= dx; goal.tilt = Math.max(-1.5, Math.min(1.5, goal.tilt + dy)); freeView(); }
+function zoom(f) {
+  goal.dist = Math.max(1.15, Math.min(45, goal.dist * f));
+  if (goal.dist > 4) goal.look = 0;                       // face the hole again when far away
+  freeView();
+}
+const norm = a => { const l = Math.hypot(...a); return a.map(x => x / l); };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+function cameraMatrix() {
+  const ct = Math.cos(cam.tilt), pos = [Math.sin(cam.turn) * ct, Math.sin(cam.tilt), Math.cos(cam.turn) * ct];
+  const right = [Math.cos(cam.turn), 0, -Math.sin(cam.turn)], upv = cross(pos, right);
+  const cl = Math.cos(cam.look), sl = Math.sin(cam.look), cr = Math.cos(cam.roll), sr = Math.sin(cam.roll);
+  const back = norm(pos.map((x, i) => x * cl - upv[i] * sl));
+  const u2 = cross(back, right);
+  const X = right.map((x, i) => x * cr + u2[i] * sr), Y = right.map((x, i) => -x * sr + u2[i] * cr);
+  return { pos: pos.map(x => x * cam.dist), rot: [...X, ...Y, ...back] };
+}
+
+/* ---------- Drawing one frame ---------- */
+let time = 40, count = 0;
+const halton = (i, b) => { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
+function render(w, h, mixIn) {
+  if (!T || T.w !== w || T.h !== h) makeTargets(w, h);
+  const { pos, rot } = cameraMatrix(), u = trace.u; count++;
+  gl.useProgram(trace.p);
+  gl.uniform2f(u.uRes, w, h);
+  gl.uniform2f(u.uJitter, halton(count % 16 + 1, 2) - .5, halton(count % 16 + 1, 3) - .5);
+  gl.uniform1f(u.uTime, time);
+  gl.uniform1f(u.uFov, (w < h ? 1.05 * Math.min(1.7, h / w) : .92) * (cam.dist < 4 ? 1 + (4 - cam.dist) * .22 : 1));
+  gl.uniform1f(u.uBend, flags.bend); gl.uniform1f(u.uDoppler, flags.doppler); gl.uniform1f(u.uDisk, flags.disk);
+  gl.uniform3fv(u.uCam, pos); gl.uniformMatrix3fv(u.uRot, false, rot);
+  pass(trace, T.raw.f, w, h);
+  pass(blend, T.now.f, w, h, T.raw, T.old, T.fresh ? 1 : mixIn); T.fresh = false;
+  let from = T.now;                                       // glow: shrink, then grow and add
+  for (const m of T.mips) { pass(down, m.f, m.w, m.h, from); from = m; }
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  for (let i = T.mips.length - 1; i > 0; i--) pass(up, T.mips[i - 1].f, T.mips[i - 1].w, T.mips[i - 1].h, T.mips[i], null, .8);
+  gl.disable(gl.BLEND);
+  pass(show, null, canvas.width, canvas.height, T.now, T.mips[0], .4 * Math.min(1, .22 + cam.dist * .065));
+  [T.now, T.old] = [T.old, T.now];
+}
+function fit() {
+  const d = Math.min(devicePixelRatio || 1, 2), w = Math.round(innerWidth * d), h = Math.round(innerHeight * d);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+}
+
+/* ---------- Main loop ---------- */
+let last = 0, slow = 0, seen = 0, clockText = "";
+function frame(now) {
+  requestAnimationFrame(frame);
+  const real = Math.max(.001, (now - last) / 1000), dt = Math.min(.1, real); last = now;
+  // Drop or raise the resolution to keep things smooth on any computer.
+  if (real < .5) { slow += real; seen++; }
+  if (seen === 24) {
+    const avg = slow / seen; slow = seen = 0;
+    if (avg > 1 / 32 && scale > .3) scale = Math.max(.3, scale * .8);
+    else if (avg < 1 / 52 && scale < 1) scale = Math.min(1, scale * 1.12);
+  }
+  if (!still) { time += dt; if (now - moved > 2500 && !held.size) goal.turn += dt * .012; }
+  const ease = still ? 1 : 1 - Math.exp(-dt * 2.6);
+  for (const k of ["tilt", "look", "roll", "turn"]) cam[k] += (goal[k] - cam[k]) * ease;
+  cam.dist *= Math.pow(goal.dist / cam.dist, ease);
+  fit();
+  render(Math.max(2, Math.round(canvas.width * scale)), Math.max(2, Math.round(canvas.height * scale)), 1 - Math.exp(-dt / .06));
+  const min = Math.round(60 / Math.sqrt(1 - 1 / cam.dist)), hr = Math.floor(min / 60);
+  const text = `${cam.dist.toFixed(1)} horizon radii from the centre. One hour here is ${hr} h ${min % 60} min far away.`;
+  if (text !== clockText) $("clock").textContent = clockText = text;
+}
+
+/* ---------- Input ---------- */
+const held = new Map(); let pinch = 0;
+canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); held.set(e.pointerId, [e.clientX, e.clientY]); pinch = 0; });
+canvas.addEventListener("pointermove", e => {
+  const was = held.get(e.pointerId); if (!was) return;
+  held.set(e.pointerId, [e.clientX, e.clientY]);
+  if (held.size === 1) orbit((e.clientX - was[0]) * .005, (e.clientY - was[1]) * .005);
+  else { const [a, b] = [...held.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]); if (pinch) zoom(pinch / d); pinch = d; }
+});
+for (const n of ["pointerup", "pointercancel"]) canvas.addEventListener(n, e => { held.delete(e.pointerId); pinch = 0; });
+canvas.addEventListener("wheel", e => { e.preventDefault(); zoom(Math.exp(Math.max(-60, Math.min(60, e.deltaY)) * .0025)); }, { passive: false });
+const toggleUI = () => $("ui").classList.toggle("off");
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key;
+  if (k === "h" || k === "H") toggleUI();
+  else if (k === "ArrowLeft") orbit(.12, 0); else if (k === "ArrowRight") orbit(-.12, 0);
+  else if (k === "ArrowUp") orbit(0, .08); else if (k === "ArrowDown") orbit(0, -.08);
+  else if (k === "+" || k === "=") zoom(.88); else if (k === "-") zoom(1.14);
+});
+canvas.addEventListener("click", () => { if ($("ui").classList.contains("off") && performance.now() - moved > 300) toggleUI(); });
+document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => setView(b.dataset.view));
+document.querySelectorAll("[data-flag]").forEach(b => b.onclick = () => {
+  const f = b.dataset.flag; flags[f] = !flags[f];
+  b.setAttribute("aria-pressed", flags[f]); $("note").textContent = FLAG_NOTES[f][+flags[f]];
+});
+$("hide").onclick = toggleUI;
+// Full-resolution still: average 24 slightly shifted frames for clean edges.
+function sharpFrame() {
+  fit();
+  const w = canvas.width, h = canvas.height;
+  for (let i = 0; i < 24; i++) render(w, h, 1 / (i + 1));
+}
+$("save").onclick = () => {
+  makeTargets(canvas.width, canvas.height); sharpFrame();
+  canvas.toBlob(b => { const a = document.createElement("a"); a.href = URL.createObjectURL(b); a.download = "black-hole.png"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); });
+};
+setView("wide"); requestAnimationFrame(t => { last = t; frame(t); });
+</script>
+</body>
+</html>
