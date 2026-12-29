@@ -26,12 +26,6 @@ The disk gets hotter toward the middle. Its inner gas moves at half the speed of
 
 **Check:** the shadow's size matches the exact formula to within about 0.2% at 6, 19 and 40 horizon radii.
 
-## What isn't realistic
-
-- The black hole doesn't spin. Real ones usually do.
-- Real disks are far hotter and glow mostly in X-rays. The colours here are shifted so you can see them.
-- The gas pattern and stars are made up.
-
 ## Files
 
 - `index.html`: the whole program, with no libraries
